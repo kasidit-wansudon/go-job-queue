@@ -22,7 +22,8 @@ import (
 )
 
 // eachBackend runs a test against Redis (an in-memory server, or a real one if
-// JOBQUEUE_TEST_REDIS is host:port) and, if JOBQUEUE_TEST_MYSQL is a DSN whose
+// JOBQUEUE_TEST_REDIS is host:port, or a cluster if it is several, separated by
+// commas) and, if JOBQUEUE_TEST_MYSQL is a DSN whose
 // user may create databases, against MySQL.
 func eachBackend(t *testing.T, test func(t *testing.T, backend Option)) {
 	t.Run("redis", func(t *testing.T) { test(t, WithRedis(testRedis(t))) })
@@ -34,15 +35,39 @@ func testRedis(t *testing.T) (redis.UniversalClient, string) {
 	if addr == "" {
 		addr = miniredis.RunT(t).Addr()
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr})
+	client := connect(addr, nil)
 	namespace := "test-" + newToken()
 	t.Cleanup(func() {
-		if keys, _ := client.Keys(context.Background(), "{"+namespace+"}*").Result(); len(keys) > 0 {
-			client.Del(context.Background(), keys...)
+		ctx := context.Background()
+		clean := func(ctx context.Context, node *redis.Client) error {
+			keys, err := node.Keys(ctx, "{"+namespace+"}*").Result()
+			if len(keys) > 0 {
+				err = node.Del(ctx, keys...).Err()
+			}
+			return err
+		}
+		if cluster, ok := client.(*redis.ClusterClient); ok {
+			cluster.ForEachMaster(ctx, clean)
+		} else {
+			clean(ctx, client.(*redis.Client))
 		}
 		client.Close()
 	})
 	return client, namespace
+}
+
+type dialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func connect(addrs string, dial dialer) redis.UniversalClient {
+	return redis.NewUniversalClient(&redis.UniversalOptions{Addrs: strings.Split(addrs, ","), Dialer: dial})
+}
+
+// addrsOf is the opposite of connect.
+func addrsOf(client redis.UniversalClient) string {
+	if cluster, ok := client.(*redis.ClusterClient); ok {
+		return strings.Join(cluster.Options().Addrs, ",")
+	}
+	return client.(*redis.Client).Options().Addr
 }
 
 func testMySQL(t *testing.T) *sql.DB {
@@ -283,12 +308,9 @@ func (c *lossy) Read(b []byte) (int, error) {
 func TestLostAnswerFromRedis(t *testing.T) {
 	direct, namespace := testRedis(t)
 	var armed atomic.Bool
-	client := redis.NewClient(&redis.Options{
-		Addr: direct.(*redis.Client).Options().Addr,
-		Dialer: func(_ context.Context, network, addr string) (net.Conn, error) {
-			conn, err := net.Dial(network, addr)
-			return &lossy{Conn: conn, armed: &armed}, err
-		},
+	client := connect(addrsOf(direct), func(_ context.Context, network, addr string) (net.Conn, error) {
+		conn, err := net.Dial(network, addr)
+		return &lossy{Conn: conn, armed: &armed}, err
 	})
 	defer client.Close()
 	q := New(WithRedis(client, namespace))
@@ -309,6 +331,100 @@ func TestLostAnswerFromRedis(t *testing.T) {
 		t.Fatalf("claimed %+v, stats %+v", job, st)
 	}
 	must(t, q.store.finish(t.Context(), job, outcome{status: StatusDone}))
+}
+
+// While a cluster moves a slot, some keys of the queue are on one node and some
+// on another. A script that ran then would see half a queue, or stop halfway.
+func TestSlotMovesUnderLoad(t *testing.T) {
+	client, namespace := testRedis(t)
+	cluster, ok := client.(*redis.ClusterClient)
+	if !ok {
+		t.Skip("JOBQUEUE_TEST_REDIS is not a cluster")
+	}
+	ctx := t.Context()
+	slot, err := cluster.ClusterKeySlot(ctx, "{"+namespace+"}:").Result()
+	must(t, err)
+	var from, to *redis.Client
+	var fromID, toID, toAddr string
+	slots, err := cluster.ClusterSlots(ctx).Result()
+	must(t, err)
+	for _, s := range slots {
+		node := redis.NewClient(&redis.Options{Addr: s.Nodes[0].Addr})
+		t.Cleanup(func() { node.Close() })
+		if int64(s.Start) <= slot && slot <= int64(s.End) {
+			from, fromID = node, s.Nodes[0].ID
+		} else if to == nil {
+			to, toID, toAddr = node, s.Nodes[0].ID, s.Nodes[0].Addr
+		}
+	}
+	t.Cleanup(func() { // for when the test ends halfway
+		for _, node := range []*redis.Client{from, to} {
+			node.Do(context.Background(), "CLUSTER", "SETSLOT", slot, "STABLE")
+		}
+	})
+	move := func(from, to *redis.Client, fromID, toID, toAddr string) {
+		must(t, to.Do(ctx, "CLUSTER", "SETSLOT", slot, "IMPORTING", fromID).Err())
+		must(t, from.Do(ctx, "CLUSTER", "SETSLOT", slot, "MIGRATING", toID).Err())
+		host, port, _ := net.SplitHostPort(toAddr)
+		for {
+			keys, err := from.ClusterGetKeysInSlot(ctx, int(slot), 5).Result()
+			must(t, err)
+			if len(keys) == 0 {
+				break
+			}
+			for _, key := range keys {
+				must(t, from.Migrate(ctx, host, port, key, 0, time.Second).Err())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, node := range []*redis.Client{to, from} {
+			must(t, node.Do(ctx, "CLUSTER", "SETSLOT", slot, "NODE", toID).Err())
+		}
+	}
+
+	const jobs = 300
+	q := New(WithRedis(client, namespace), quiet, WithBackoff(fastRetry))
+	var mu sync.Mutex
+	runs := map[string]int{}
+	q.Register("h", func(_ context.Context, payload []byte) error {
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		runs[string(payload)]++
+		return nil
+	})
+	start(t, q, WorkerConfig{Concurrency: 5, PollInterval: 10 * time.Millisecond})
+	ids := map[int64]bool{}
+	added := make(chan struct{})
+	go func() {
+		defer close(added)
+		for i := range jobs {
+			for {
+				id, err := q.Enqueue(ctx, "h", i, WithIdempotencyKey(fmt.Sprint(i)))
+				if err == nil {
+					ids[id] = true
+					break
+				}
+				if !redis.IsTryAgainError(err) {
+					t.Errorf("Enqueue: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	move(from, to, fromID, toID, toAddr)
+	time.Sleep(100 * time.Millisecond)
+	move(to, from, toID, fromID, from.Options().Addr)
+	<-added
+	eventually(t, "all jobs are done", func() bool { return statsOf(t, q, "default").Done == jobs })
+	if st := statsOf(t, q, "default"); len(ids) != jobs || len(runs) != jobs || st != (Stats{Done: jobs}) {
+		t.Errorf("%d ids, %d jobs ran, stats %+v", len(ids), len(runs), st)
+	}
+	for payload, n := range runs {
+		if n != 1 {
+			t.Errorf("job %s ran %d times", payload, n)
+		}
+	}
 }
 
 func TestDeadLetters(t *testing.T) {
@@ -400,6 +516,16 @@ func TestEnqueueRefuses(t *testing.T) {
 		t.Errorf("something was stored: %+v", st)
 	}
 	add(t, q, "h", 1, WithQueue(strings.Repeat("ü", 50)))
+}
+
+// The part in braces decides the slot. Without it, every key would have its own.
+func TestNamespaceWithoutASlot(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("a namespace that starts with } was accepted")
+		}
+	}()
+	WithRedis(nil, "}app")
 }
 
 func second(_ int64, err error) error { return err }

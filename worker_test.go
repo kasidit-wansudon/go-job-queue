@@ -17,8 +17,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 var quiet = WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -479,7 +477,7 @@ func TestExponentialBackoff(t *testing.T) {
 // is both sides: with JOBQUEUE_HELPER set it is the victim.
 func TestKilledWorker(t *testing.T) {
 	if addr := os.Getenv("JOBQUEUE_HELPER"); addr != "" {
-		q := New(WithRedis(redis.NewClient(&redis.Options{Addr: addr}), os.Getenv("JOBQUEUE_NAMESPACE")), quiet)
+		q := New(WithRedis(connect(addr, nil), os.Getenv("JOBQUEUE_NAMESPACE")), quiet)
 		q.Register("h", func(context.Context, []byte) error { fmt.Println("started"); select {} })
 		must(t, q.StartWorkers(context.Background(), WorkerConfig{Concurrency: 1, Lease: 500 * time.Millisecond}))
 		select {}
@@ -495,7 +493,7 @@ func TestKilledWorker(t *testing.T) {
 	id := add(t, q, "h", 1)
 
 	victim := exec.Command(os.Args[0], "-test.run=^TestKilledWorker$")
-	victim.Env = append(os.Environ(), "JOBQUEUE_HELPER="+client.(*redis.Client).Options().Addr, "JOBQUEUE_NAMESPACE="+namespace)
+	victim.Env = append(os.Environ(), "JOBQUEUE_HELPER="+addrsOf(client), "JOBQUEUE_NAMESPACE="+namespace)
 	out, err := victim.StdoutPipe()
 	must(t, err)
 	must(t, victim.Start())

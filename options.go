@@ -23,10 +23,15 @@ func WithMySQL(db *sql.DB) Option {
 }
 
 // WithRedis stores jobs in Redis. Queues that share a server and have to be
-// kept apart need different namespaces; an empty one means "jobqueue".
+// kept apart need different namespaces; an empty one means "jobqueue". In a
+// cluster, all keys of a namespace are on one node. It panics if the namespace
+// starts with }, because its keys would be all over the cluster.
 func WithRedis(client redis.UniversalClient, namespace string) Option {
 	if namespace == "" {
 		namespace = "jobqueue"
+	}
+	if namespace[0] == '}' {
+		panic("jobqueue: a Redis namespace must not start with }")
 	}
 	// The braces keep all keys in one slot, because every script touches several.
 	return func(q *Queue) { q.store = &redisStore{client: client, prefix: "{" + namespace + "}:"} }

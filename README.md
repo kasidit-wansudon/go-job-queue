@@ -170,8 +170,13 @@ options of `New`. The default backoff starts at two seconds and doubles up to an
   queue table `jobs`; use another database then. MariaDB does not know the
   collation in the migration.
 - Redis: switch on `appendonly`, or a crash of the server loses the last jobs, and
-  use `maxmemory-policy noeviction`. All keys share one hash slot, so a cluster
-  should accept them, but this was never tried on one.
+  use `maxmemory-policy noeviction`.
+- Redis Cluster works, with a client from `redis.NewClusterClient`. All keys of a
+  namespace share one hash slot, so one node does all the work of a namespace.
+  While that slot moves to another node the queue stands still: workers wait, and
+  `Enqueue` gives up after a few tries with an error for which
+  `redis.IsTryAgainError` is true. When a node dies, its replica takes over, but
+  jobs that had not reached the replica yet are lost.
 - There is no web interface, no cron schedule and no chaining of jobs.
 
 ## Tests
@@ -186,11 +191,15 @@ This uses an in-memory Redis and skips MySQL. For real servers:
 JOBQUEUE_TEST_MYSQL='root@tcp(127.0.0.1:3306)/' JOBQUEUE_TEST_REDIS=127.0.0.1:6379 go test -race ./...
 ```
 
+Several addresses, separated by commas, mean a Redis Cluster. That also moves the
+slot of a queue to another node and back while jobs run.
+
 Each test makes its own MySQL database or Redis namespace and removes it. The
 tests let claimers race for the same jobs, kill a worker process in the middle of
 a job, cut the connection during renewals, lose the answer to an `Enqueue`, and
-stop a queue in every phase of a job. They were last run with MySQL 9.6 and
-Redis 8.2.
+stop a queue in every phase of a job. They were last run with MySQL 8.4 and 9.6, and
+with Redis 8.2 alone and as a cluster of three nodes. The death of a cluster node
+was tried by hand once: the replica took over, and all accepted jobs ran.
 
 ## License
 

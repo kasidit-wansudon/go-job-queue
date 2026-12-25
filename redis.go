@@ -180,8 +180,12 @@ drop(job, ARGV[1], 'failed')
 return 1`)
 )
 
+// The names of the two keys never exist. They tell a cluster which node has the
+// queue, and while the slot moves to another node, which happens key by key, the
+// absence of one among several makes Redis answer TRYAGAIN instead of running
+// the script on half of the data.
 func (s *redisStore) run(ctx context.Context, sc *redis.Script, args ...any) *redis.Cmd {
-	return sc.Run(ctx, s.client, []string{s.prefix}, args...)
+	return sc.Run(ctx, s.client, []string{s.prefix, s.prefix + "-"}, args...)
 }
 
 // change runs a script that answers 0 if the job was not in the right state.
