@@ -164,6 +164,18 @@ func TestFailuresThatEndTheJob(t *testing.T) {
 	}
 }
 
+// Nobody waits for the next poll when the job was added here or a slot became free.
+func TestNoWaitForThePoll(t *testing.T) {
+	q := New(WithRedis(testRedis(t)), quiet)
+	q.Register("h", func(context.Context, []byte) error { return nil })
+	start(t, q, WorkerConfig{PollInterval: time.Hour})
+	time.Sleep(50 * time.Millisecond) // the first look finds nothing
+	for i := range 3 {
+		add(t, q, "h", i)
+	}
+	eventually(t, "all done", func() bool { return statsOf(t, q, "default").Done == 3 })
+}
+
 func TestConcurrencyLimits(t *testing.T) {
 	q := New(WithRedis(testRedis(t)), quiet)
 	var a, b, peakA, peakAll atomic.Int32
@@ -240,7 +252,7 @@ type flaky struct {
 	store
 	onClaim  func()
 	onExtend func() error
-	onFinish func() error
+	onFinish func(ctx context.Context) error
 }
 
 func (f *flaky) claim(ctx context.Context, queue string, n int, lease time.Duration) ([]Job, error) {
@@ -262,7 +274,7 @@ func (f *flaky) extend(ctx context.Context, job Job, lease time.Duration) error 
 
 func (f *flaky) finish(ctx context.Context, job Job, o outcome) error {
 	if f.onFinish != nil {
-		if err := f.onFinish(); err != nil {
+		if err := f.onFinish(ctx); err != nil {
 			return err
 		}
 	}
@@ -320,15 +332,19 @@ func TestShortOutageDoesNotCancelHandler(t *testing.T) {
 func TestOutcomeSurvivesBackendHiccup(t *testing.T) {
 	q := New(WithRedis(testRedis(t)), quiet)
 	var tries, runs atomic.Int32
-	q.store = &flaky{store: q.store, onFinish: func() error {
-		if tries.Add(1) < 3 {
+	q.store = &flaky{store: q.store, onFinish: func(ctx context.Context) error {
+		switch tries.Add(1) {
+		case 1:
 			return errors.New("connection reset")
+		case 2: // no answer at all
+			<-ctx.Done()
+			return ctx.Err()
 		}
 		return nil
 	}}
 	q.Register("h", func(context.Context, []byte) error { runs.Add(1); return nil })
 	add(t, q, "h", 1)
-	start(t, q, WorkerConfig{})
+	start(t, q, WorkerConfig{Lease: 900 * time.Millisecond})
 	eventually(t, "job done", func() bool { return statsOf(t, q, "default").Done == 1 })
 	if runs.Load() != 1 {
 		t.Errorf("the job ran %d times", runs.Load())
@@ -376,14 +392,25 @@ func TestShutdownDeadlinePutsJobsBack(t *testing.T) {
 		<-begun
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		if err := q.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		if err := q.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "of 1 interrupted") {
 			t.Errorf("Shutdown = %v", err)
+		}
+		if err := q.Shutdown(ctx); err == nil {
+			t.Error("a second Shutdown hides that a job was interrupted")
 		}
 		// It was the only attempt, and it still has it.
 		if job := claimOne(t, New(backend), time.Minute); job.Attempts != 1 {
 			t.Errorf("attempts = %d", job.Attempts)
 		}
 	})
+}
+
+func TestShutdownWithNothingToInterrupt(t *testing.T) {
+	q := New(WithRedis(testRedis(t)), quiet)
+	must(t, q.StartWorkers(t.Context(), WorkerConfig{Concurrency: 1}))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	must(t, q.Shutdown(ctx))
 }
 
 func TestShutdownGivesUpOnStubbornHandler(t *testing.T) {
@@ -396,7 +423,7 @@ func TestShutdownGivesUpOnStubbornHandler(t *testing.T) {
 	<-begun
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := q.Shutdown(ctx); err == nil || !strings.Contains(err.Error(), "1 handlers did not stop") {
+	if err := q.Shutdown(ctx); err == nil || !strings.Contains(err.Error(), "1 handler(s) did not stop") {
 		t.Errorf("Shutdown = %v", err)
 	}
 	eventually(t, "the lease running out", func() bool { n, _ := q.store.reap(t.Context()); return n == 1 })

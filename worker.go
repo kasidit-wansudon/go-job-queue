@@ -89,9 +89,10 @@ type workers struct {
 	loops   sync.WaitGroup // dispatcher and janitor
 	running sync.WaitGroup // handlers
 
-	mu    sync.Mutex
-	total int
-	busy  map[string]int
+	mu          sync.Mutex
+	total       int
+	busy        map[string]int
+	interrupted int // handlers that Shutdown cut off, whose jobs went back
 }
 
 func startWorkers(ctx context.Context, q *Queue, cfg WorkerConfig) *workers {
@@ -182,6 +183,11 @@ func (w *workers) run(job Job) {
 	stopRenewing()
 
 	o := w.judge(job, err)
+	if o.uncounted {
+		w.mu.Lock()
+		w.interrupted++
+		w.mu.Unlock()
+	}
 	if o.status != StatusDone {
 		w.q.log.Warn("jobqueue: attempt failed", "job", job.ID, "handler", job.Handler,
 			"attempt", job.Attempts, "of", job.MaxAttempts, "next", o.status, "delay", o.delay, "error", err)
@@ -234,7 +240,10 @@ func (w *workers) finish(job Job, o outcome) {
 	ctx, cancel := context.WithTimeout(w.abandoned, w.cfg.Lease)
 	defer cancel()
 	for pause := 50 * time.Millisecond; ; pause = min(2*pause, time.Second) {
-		err := w.q.store.finish(ctx, job, o)
+		// A connection that hangs must not use up the time for the next try.
+		call, endCall := context.WithTimeout(ctx, min(storeTimeout, w.cfg.Lease/3))
+		err := w.q.store.finish(call, job, o)
+		endCall()
 		if err == nil {
 			return
 		}
@@ -324,11 +333,14 @@ func (w *workers) shutdown(ctx context.Context) error {
 	w.interrupt(ErrShutdown)
 	select {
 	case <-done:
-		return fmt.Errorf("jobqueue: handlers were interrupted and their jobs put back: %w", ctx.Err())
+		if w.interrupted == 0 {
+			return nil
+		}
+		return fmt.Errorf("jobqueue: put back the jobs of %d interrupted handler(s): %w", w.interrupted, ctx.Err())
 	case <-time.After(shutdownGrace):
 	}
 	w.abandon()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return fmt.Errorf("jobqueue: %d handlers did not stop, their jobs will run again: %w", w.total, ctx.Err())
+	return fmt.Errorf("jobqueue: %d handler(s) did not stop, their jobs will run again: %w", w.total, ctx.Err())
 }

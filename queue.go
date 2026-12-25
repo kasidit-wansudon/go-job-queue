@@ -184,7 +184,7 @@ func (q *Queue) StartWorkers(ctx context.Context, cfg WorkerConfig) error {
 // first, the contexts of the remaining handlers are cancelled; those that
 // return within two seconds have their job put back, without losing an
 // attempt. Jobs of handlers that do not react are started again elsewhere once
-// their lease has run out. The error is nil only if nothing was interrupted.
+// their lease has run out. The error is nil if nothing was interrupted.
 func (q *Queue) Shutdown(ctx context.Context) error {
 	q.mu.Lock()
 	q.closed = true
