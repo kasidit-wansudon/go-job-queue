@@ -11,7 +11,8 @@ when it dies, somebody else gets it.
 
 ## Quick start
 
-Needs Go 1.26 and MySQL 8.0.17 or newer (or Redis, see below).
+Needs Go 1.26 and MySQL 8.0.17 or newer (or Redis, see below). The program expects
+a database called `app`; the tables it makes itself.
 
 ```bash
 go get github.com/kasidit-wansudon/go-job-queue
@@ -113,6 +114,10 @@ those that return within two seconds go back into the queue with the attempt giv
 back. Only a handler that ignores its context leaves its job blocked until the
 lease runs out.
 
+**An error from `Enqueue` can mean "maybe".** When the connection breaks before the
+answer, the job may be stored all the same. With an idempotency key it is safe to
+ask again.
+
 **The clocks of the workers do not matter.** All times come from the database.
 
 ## API
@@ -155,8 +160,9 @@ options of `New`. The default backoff starts at two seconds and doubles up to an
 
 ## Good to know
 
-- Jobs of other processes, and delayed ones, are noticed at the next poll, so up
-  to a second late. An idle process costs one short transaction (or Redis script) per queue and poll.
+- Jobs of other processes, delayed ones, retries and those added with `WithTx` are
+  noticed at the next poll, so up to a second late. An idle process costs one short
+  transaction (or Redis script) per queue and poll.
 - A job without a registered handler fails like any other. Start the workers that
   know a new kind of job before you add the first one.
 - Dead letters stay, and keep their idempotency key, until `Retry` or `Discard`.
@@ -181,9 +187,10 @@ JOBQUEUE_TEST_MYSQL='root@tcp(127.0.0.1:3306)/' JOBQUEUE_TEST_REDIS=127.0.0.1:63
 ```
 
 Each test makes its own MySQL database or Redis namespace and removes it. The
-tests let claimers race for the same jobs, kill a worker process in the middle of a job, cut the
-connection during renewals, and stop a queue in every phase of a job. They were
-last run with MySQL 9.6 and Redis 8.2.
+tests let claimers race for the same jobs, kill a worker process in the middle of
+a job, cut the connection during renewals, lose the answer to an `Enqueue`, and
+stop a queue in every phase of a job. They were last run with MySQL 9.6 and
+Redis 8.2.
 
 ## License
 
