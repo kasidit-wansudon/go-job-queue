@@ -1,14 +1,18 @@
 package jobqueue
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,6 +253,62 @@ func TestTakenBackJobsKeepOrder(t *testing.T) {
 			}
 		}
 	})
+}
+
+// lossy passes on the next script it sees, but the answer gets lost.
+type lossy struct {
+	net.Conn
+	armed *atomic.Bool
+	lost  bool
+}
+
+func (c *lossy) Write(b []byte) (int, error) {
+	if bytes.Contains(bytes.ToLower(b), []byte("evalsha")) && c.armed.CompareAndSwap(true, false) {
+		c.lost = true
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *lossy) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.lost {
+		c.Conn.Close()
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+// go-redis sends a script again when the connection breaks. That must neither
+// add a job twice nor claim jobs that nobody hears of.
+func TestLostAnswerFromRedis(t *testing.T) {
+	direct, namespace := testRedis(t)
+	var armed atomic.Bool
+	client := redis.NewClient(&redis.Options{
+		Addr: direct.(*redis.Client).Options().Addr,
+		Dialer: func(_ context.Context, network, addr string) (net.Conn, error) {
+			conn, err := net.Dial(network, addr)
+			return &lossy{Conn: conn, armed: &armed}, err
+		},
+	})
+	defer client.Close()
+	q := New(WithRedis(client, namespace))
+	first := add(t, q, "h", 1) // from here on the server knows the scripts
+	if job := claimOne(t, q, time.Minute); job.ID != first {
+		t.Fatalf("claimed %+v", job)
+	}
+
+	armed.Store(true)
+	id := add(t, q, "h", 2)
+	if st := statsOf(t, q, "default"); armed.Load() || st.Pending != 1 {
+		t.Fatalf("after one Enqueue: %+v", st)
+	}
+	add(t, q, "h", 3)
+	armed.Store(true)
+	job := claimOne(t, q, time.Minute)
+	if st := statsOf(t, q, "default"); armed.Load() || job.ID != id || job.Attempts != 1 || st.Running != 2 {
+		t.Fatalf("claimed %+v, stats %+v", job, st)
+	}
+	must(t, q.store.finish(t.Context(), job, outcome{status: StatusDone}))
 }
 
 func TestDeadLetters(t *testing.T) {

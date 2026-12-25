@@ -21,9 +21,14 @@ import (
 //	done:<queue>      score: when it finished, the same for failed:<queue>
 //	key:<key>         idempotency key -> id
 //	queues, paused    sets of queue names
+//	call:<token>      what a recent insert or claim did, for a minute
 //
 // Every change is a script, so it happens as a whole or not at all, and all
 // times are microseconds from the clock of the server.
+//
+// go-redis sends a command again when the connection breaks before the answer.
+// The first one may have worked, so insert and claim carry a token: the second
+// time they only repeat their answer instead of taking or adding more jobs.
 type redisStore struct {
 	client redis.UniversalClient
 	prefix string
@@ -53,7 +58,9 @@ func script(body string) *redis.Script { return redis.NewScript(luaCommon + body
 
 var (
 	luaInsert = script(`
-local queue, handler, payload, max, timeout, key, delay = unpack(ARGV)
+local queue, handler, payload, max, timeout, key, delay, token = unpack(ARGV)
+local before = redis.call('GET', p .. 'call:' .. token)
+if before then return tonumber(before) end
 if key ~= '' then
   local id = redis.call('GET', p .. 'key:' .. key)
   if id then return tonumber(id) end
@@ -65,20 +72,26 @@ redis.call('HSET', p .. 'job:' .. int(id), 'id', int(id), 'queue', queue, 'handl
 redis.call('ZADD', p .. 'pending:' .. queue, int(t + tonumber(delay)), member(id))
 redis.call('SADD', p .. 'queues', queue)
 if key ~= '' then redis.call('SET', p .. 'key:' .. key, int(id)) end
+redis.call('SET', p .. 'call:' .. token, int(id), 'EX', 60)
 return id`)
 
 	luaClaim = script(`
 local queue, n, lease, token = unpack(ARGV)
-local jobs = {}
-if redis.call('SISMEMBER', p .. 'paused', queue) == 1 then return jobs end
+local jobs, ids = {}, {}
+for id in string.gmatch(redis.call('GET', p .. 'call:' .. token) or '', '%d+') do
+  jobs[#jobs + 1] = redis.call('HGETALL', p .. 'job:' .. id)
+end
+if #jobs > 0 or redis.call('SISMEMBER', p .. 'paused', queue) == 1 then return jobs end
 local t = now()
 for _, m in ipairs(redis.call('ZRANGEBYSCORE', p .. 'pending:' .. queue, '-inf', int(t), 'LIMIT', 0, n)) do
-  local job = p .. 'job:' .. int(tonumber(m))
+  ids[#ids + 1] = int(tonumber(m))
+  local job = p .. 'job:' .. ids[#ids]
   redis.call('HINCRBY', job, 'attempts', 1)
   redis.call('HSET', job, 'lease', token)
   move(job, m, 'pending', 'running', t + tonumber(lease))
   jobs[#jobs + 1] = redis.call('HGETALL', job)
 end
+if #ids > 0 then redis.call('SET', p .. 'call:' .. token, table.concat(ids, ' '), 'EX', 60) end
 return jobs`)
 
 	luaExtend = script(`
@@ -185,7 +198,7 @@ func (s *redisStore) insert(ctx context.Context, job Job, o enqueueOptions) (int
 		return 0, errors.New("WithTx needs the MySQL backend")
 	}
 	return s.run(ctx, luaInsert, o.queue, job.Handler, job.Payload, o.maxAttempts,
-		o.timeout.Microseconds(), o.key, max(0, o.delay.Microseconds())).Int64()
+		o.timeout.Microseconds(), o.key, max(0, o.delay.Microseconds()), newToken()).Int64()
 }
 
 func (s *redisStore) claim(ctx context.Context, queue string, n int, lease time.Duration) ([]Job, error) {
