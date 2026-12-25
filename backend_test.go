@@ -333,6 +333,14 @@ func TestLostAnswerFromRedis(t *testing.T) {
 	must(t, q.store.finish(t.Context(), job, outcome{status: StatusDone}))
 }
 
+// slotMoves tells whether the client gave up because the slot is on its way. It is
+// sent back and forth between the two nodes, so any of their answers can be last.
+func slotMoves(err error) bool {
+	_, ask := redis.IsAskError(err)
+	_, moved := redis.IsMovedError(err)
+	return ask || moved || redis.IsTryAgainError(err)
+}
+
 // While a cluster moves a slot, some keys of the queue are on one node and some
 // on another. A script that ran then would see half a queue, or stop halfway.
 func TestSlotMovesUnderLoad(t *testing.T) {
@@ -405,7 +413,7 @@ func TestSlotMovesUnderLoad(t *testing.T) {
 					ids[id] = true
 					break
 				}
-				if !redis.IsTryAgainError(err) {
+				if !slotMoves(err) {
 					t.Errorf("Enqueue: %v", err)
 					return
 				}

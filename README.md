@@ -174,9 +174,9 @@ options of `New`. The default backoff starts at two seconds and doubles up to an
 - Redis Cluster works, with a client from `redis.NewClusterClient`. All keys of a
   namespace share one hash slot, so one node does all the work of a namespace.
   While that slot moves to another node the queue stands still: workers wait, and
-  `Enqueue` gives up after a few tries with an error for which
-  `redis.IsTryAgainError` is true. When a node dies, its replica takes over, but
-  jobs that had not reached the replica yet are lost.
+  `Enqueue` gives up after a few tries with what Redis said last: `TRYAGAIN`, `ASK`
+  or `MOVED`. Call it again a little later. When a node dies, its replica takes
+  over, but jobs that had not reached the replica yet are lost.
 - There is no web interface, no cron schedule and no chaining of jobs.
 
 ## Tests
